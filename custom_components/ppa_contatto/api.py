@@ -411,14 +411,9 @@ class PPAContattoAPI:
                 except json.JSONDecodeError as err:
                     _LOGGER.warning("Failed to parse Socket.IO event data: %s", err)
 
-            # Send pong ("3") after every message EXCEPT the initial handshake (0)
-            # Only send pong after namespace is connected
-            if (
-                not message.startswith("0")
-                and self._websocket_namespace_connected
-                and self._websocket
-                and not self._websocket.closed
-            ):
+            # Engine.IO v4: the server sends ping ("2") and the client answers
+            # pong ("3"). Answer only actual pings.
+            if message == "2" and self._websocket and not self._websocket.closed:
                 await self._websocket.send_str("3")
 
         except Exception as err:
@@ -486,16 +481,11 @@ class PPAContattoAPI:
                     self._websocket_connected = False
                     break
 
-                # Send the ping.
-                try:
-                    if self._websocket_namespace_connected:
-                        await self._websocket.send_str("2")
-                        if self._waiting_pong_since == 0:
-                            self._waiting_pong_since = time.monotonic()
-                except Exception as err:  # noqa: BLE001
-                    _LOGGER.warning("WebSocket client ping failed (socket is likely dead): %s", err)
-                    self._websocket_connected = False
-                    break
+                # No client ping: in Engine.IO v4 (EIO=4) heartbeats go server ->
+                # client only, and a client "2" makes the server close the socket
+                # ("invalid heartbeat direction"), which caused a reconnect every
+                # ~30 s. Liveness comes from the server's own pings, checked by
+                # websocket_is_stale().
         except asyncio.CancelledError:
             raise
         except Exception as err:  # noqa: BLE001
