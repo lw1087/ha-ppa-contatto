@@ -269,6 +269,12 @@ class PPAContattoAPI:
             websocket_url = f"{WEBSOCKET_URL}?{'&'.join(encoded_params)}"
             _LOGGER.debug("Connecting to WebSocket: %s", websocket_url.replace(self.access_token, "***TOKEN***"))
 
+            # Tear down any previous socket/session first. The listener only flags
+            # a server-side close as disconnected; without this every reconnect
+            # replaced the old ClientSession without closing it ("Unclosed client
+            # session" on each cycle).
+            await self._cleanup_websocket()
+
             # Create WebSocket session
             self._websocket_session = aiohttp.ClientSession()
 
@@ -315,16 +321,12 @@ class PPAContattoAPI:
                 # Any frame also clears any pending pong wait.
                 self._waiting_pong_since = 0.0
 
-                # First frame post-connect = success. Reset reconnect counters.
+                # The server sends the Engine.IO open packet ("0") even when it is
+                # about to drop the connection, so the first frame is not proof of a
+                # healthy session. Counters are reset when the namespace is
+                # confirmed ("40") instead; see _handle_websocket_message.
                 if not self._first_frame_received:
                     self._first_frame_received = True
-                    if self._websocket_reconnect_count > 0 or self._consecutive_handshake_fails > 0:
-                        _LOGGER.info(
-                            "WebSocket fully alive (first frame received after %d reconnect(s))",
-                            self._websocket_reconnect_count,
-                        )
-                    self._websocket_reconnect_count = 0
-                    self._consecutive_handshake_fails = 0
 
                 if msg.type == aiohttp.WSMsgType.TEXT:
                     await self._handle_websocket_message(msg.data)
@@ -372,6 +374,16 @@ class PPAContattoAPI:
                 # Namespace connection confirmed
                 _LOGGER.info("Socket.IO namespace connected successfully")
                 self._websocket_namespace_connected = True
+                # Namespace confirmed = the connection is genuinely usable. Only now
+                # reset the backoff, so a server that drops right after the open
+                # packet makes the retry delay grow instead of looping every ~10 s.
+                if self._websocket_reconnect_count > 0 or self._consecutive_handshake_fails > 0:
+                    _LOGGER.info(
+                        "WebSocket fully alive (namespace connected after %d reconnect(s))",
+                        self._websocket_reconnect_count,
+                    )
+                self._websocket_reconnect_count = 0
+                self._consecutive_handshake_fails = 0
                 # Tell the coordinator a connect just completed — it will fire an
                 # immediate catch-up poll to replay any events the cloud delivered
                 # while we were disconnected.
